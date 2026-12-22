@@ -1698,6 +1698,7 @@ internal abstract class SqliteStore
         if (!string.IsNullOrEmpty(clientToken))
         {
             var cutoff = now.AddHours(-8).ToString("O", CultureInfo.InvariantCulture);
+            // Unfinished transfers may be orphaned, so their replay window starts when they do.
             var prior = await connection.QuerySingleOrDefaultAsync<TransferReplay>(
                 """
                 SELECT t.operation_arn AS Arn,
@@ -1708,7 +1709,7 @@ internal abstract class SqliteStore
                 LEFT JOIN imports i ON t.operation = 'import' AND i.import_arn = t.operation_arn
                 WHERE t.operation = @operation AND t.client_token = @clientToken
                   AND (e.export_arn IS NOT NULL OR i.import_arn IS NOT NULL)
-                  AND (COALESCE(e.end_time, i.end_time) IS NULL OR COALESCE(e.end_time, i.end_time) > @cutoff)
+                  AND COALESCE(e.end_time, i.end_time, e.start_time, i.start_time) > @cutoff
                 """,
                 new { operation, clientToken, cutoff }, transaction);
             if (prior is not null)

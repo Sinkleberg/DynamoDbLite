@@ -285,10 +285,81 @@ public sealed class TokenReplayDiagnosticTests(ITestOutputHelper output) : IDisp
         _ = Assert.Single(prefixes);
     }
 
+    [Fact]
+    public async Task Export_UnfinishedTokenExpiresAcrossClientsAndConcurrentRetriesShareOneExport()
+    {
+        const string token = "interrupted-export";
+        var options = FileOptions();
+        string originalArn;
+        using (var original = new DynamoDbClient(options))
+        {
+            await SeedExportAsync(original);
+            originalArn = (await StartExportAsync(original, PrimaryPrefix, token)).ExportArn;
+        }
+
+        await SetTransferStateAsync(options, true, originalArn, "IN_PROGRESS", hoursSinceStart: 7, hoursSinceCompletion: null);
+        using var observer = new DynamoDbClient(options);
+        Assert.Equal(originalArn, (await StartExportAsync(observer, PrimaryPrefix, token)).ExportArn);
+        _ = await Assert.ThrowsAsync<ExportConflictException>(() => StartExportAsync(observer, OtherPrefix, token));
+        Assert.Equal(1, CountManifests());
+        await PutAmountAsync(observer, "61");
+        await SetTransferStateAsync(options, true, originalArn, "IN_PROGRESS", hoursSinceStart: 8, hoursSinceCompletion: null);
+
+        using var gate = new Barrier(2);
+        var concurrent = SynchronizeFirstConnections(options, gate);
+        using var first = new DynamoDbClient(concurrent);
+        using var second = new DynamoDbClient(concurrent);
+        var replies = await Task.WhenAll(
+            Task.Run(() => StartExportAsync(first, PrimaryPrefix, token), Ct),
+            Task.Run(() => StartExportAsync(second, PrimaryPrefix, token), Ct));
+
+        var freshArn = replies[0].ExportArn;
+        Assert.NotEqual(originalArn, freshArn);
+        Assert.Equal(freshArn, replies[1].ExportArn);
+        Assert.Equal(2, await CountExportsAsync(observer));
+        Assert.Equal(2, CountManifests());
+        Assert.Equal("61", (await ReadExportAsync(observer, freshArn)).Amount);
+        var originalDescription = (await observer.DescribeExportAsync(new DescribeExportRequest { ExportArn = originalArn }, Ct)).ExportDescription;
+        Assert.Equal(ExportStatus.IN_PROGRESS, originalDescription.ExportStatus);
+    }
+
+    [Fact]
+    public async Task Import_UnfinishedTokenExpiresAcrossClientsWithoutReplacingExistingTable()
+    {
+        const string token = "interrupted-import";
+        var options = FileOptions();
+        await SeedImportAsync(PrimaryPrefix, "60");
+        string originalArn;
+        using (var original = new DynamoDbClient(options))
+            originalArn = (await StartImportAsync(original, TableA, PrimaryPrefix, token)).ImportArn;
+
+        await SetTransferStateAsync(options, false, originalArn, "IN_PROGRESS", hoursSinceStart: 7, hoursSinceCompletion: null);
+        using var reopened = new DynamoDbClient(options);
+        Assert.Equal(originalArn, (await StartImportAsync(reopened, TableA, PrimaryPrefix, token)).ImportArn);
+        _ = await Assert.ThrowsAsync<IdempotentParameterMismatchException>(() => StartImportAsync(reopened, TableB, PrimaryPrefix, token));
+        await SeedImportAsync(PrimaryPrefix, "61");
+        await SetTransferStateAsync(options, false, originalArn, "IN_PROGRESS", hoursSinceStart: 8, hoursSinceCompletion: null);
+
+        _ = await Assert.ThrowsAsync<ResourceInUseException>(() => StartImportAsync(reopened, TableA, PrimaryPrefix, token));
+        Assert.Equal(1, await CountImportsAsync(reopened));
+        Assert.Equal("60", await TableAmountAsync(reopened, TableA));
+
+        var fresh = await StartImportAsync(reopened, TableB, PrimaryPrefix, token);
+        Assert.NotEqual(originalArn, fresh.ImportArn);
+        Assert.Equal(fresh.ImportArn, (await StartImportAsync(reopened, TableB, PrimaryPrefix, token)).ImportArn);
+        Assert.Equal(2, await CountImportsAsync(reopened));
+        Assert.Equal("60", await TableAmountAsync(reopened, TableA));
+        Assert.Equal("61", await TableAmountAsync(reopened, TableB));
+        var originalDescription = (await reopened.DescribeImportAsync(new DescribeImportRequest { ImportArn = originalArn }, Ct)).ImportTableDescription;
+        Assert.Equal(ImportStatus.IN_PROGRESS, originalDescription.ImportStatus);
+    }
+
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Expiry_UsesCompletionTimeAndPermitsTokenReuse(bool isExport)
+    [InlineData(false, "COMPLETED")]
+    [InlineData(true, "COMPLETED")]
+    [InlineData(false, "FAILED")]
+    [InlineData(true, "FAILED")]
+    public async Task Expiry_UsesCompletionTimeAndPermitsTokenReuse(bool isExport, string status)
     {
         var options = FileOptions();
         using var first = new DynamoDbClient(options);
@@ -297,10 +368,10 @@ public sealed class TokenReplayDiagnosticTests(ITestOutputHelper output) : IDisp
         {
             await SeedExportAsync(first);
             var opened = await StartExportAsync(first, PrimaryPrefix, "reused-token");
-            await AgeTransferAsync(options, isExport, opened.ExportArn, hoursSinceCompletion: 7);
+            await SetTransferStateAsync(options, isExport, opened.ExportArn, status, hoursSinceStart: 10, hoursSinceCompletion: 7);
             var replay = await StartExportAsync(second, PrimaryPrefix, "reused-token");
             Assert.Equal(opened.ExportArn, replay.ExportArn);
-            await AgeTransferAsync(options, isExport, opened.ExportArn, hoursSinceCompletion: 9);
+            await SetTransferStateAsync(options, isExport, opened.ExportArn, status, hoursSinceStart: 10, hoursSinceCompletion: 9);
             var fresh = await StartExportAsync(second, OtherPrefix, "reused-token");
             Assert.NotEqual(opened.ExportArn, fresh.ExportArn);
             Assert.Equal(fresh.ExportArn, (await StartExportAsync(first, OtherPrefix, "reused-token")).ExportArn);
@@ -311,10 +382,10 @@ public sealed class TokenReplayDiagnosticTests(ITestOutputHelper output) : IDisp
         {
             await SeedImportAsync(PrimaryPrefix, "60");
             var opened = await StartImportAsync(first, TableA, PrimaryPrefix, "reused-token");
-            await AgeTransferAsync(options, isExport, opened.ImportArn, hoursSinceCompletion: 7);
+            await SetTransferStateAsync(options, isExport, opened.ImportArn, status, hoursSinceStart: 10, hoursSinceCompletion: 7);
             var replay = await StartImportAsync(second, TableA, PrimaryPrefix, "reused-token");
             Assert.Equal(opened.ImportArn, replay.ImportArn);
-            await AgeTransferAsync(options, isExport, opened.ImportArn, hoursSinceCompletion: 9);
+            await SetTransferStateAsync(options, isExport, opened.ImportArn, status, hoursSinceStart: 10, hoursSinceCompletion: 9);
             var fresh = await StartImportAsync(second, TableB, PrimaryPrefix, "reused-token");
             Assert.NotEqual(opened.ImportArn, fresh.ImportArn);
             Assert.Equal(fresh.ImportArn, (await StartImportAsync(first, TableB, PrimaryPrefix, "reused-token")).ImportArn);
@@ -423,19 +494,23 @@ public sealed class TokenReplayDiagnosticTests(ITestOutputHelper output) : IDisp
         };
     }
 
-    private static async Task AgeTransferAsync(DynamoDbLiteOptions options, bool isExport, string arn, int hoursSinceCompletion)
+    private static async Task SetTransferStateAsync(
+        DynamoDbLiteOptions options, bool isExport, string arn, string status, int hoursSinceStart, int? hoursSinceCompletion)
     {
         using var connection = new SqliteConnection(options.ConnectionString);
         await connection.OpenAsync(Ct);
         using var command = connection.CreateCommand();
 #pragma warning disable CA2100 // Both command templates are constants and bind every value.
         command.CommandText = isExport
-            ? "UPDATE exports SET start_time = $start, end_time = $finish WHERE export_arn = $arn"
-            : "UPDATE imports SET start_time = $start, end_time = $finish WHERE import_arn = $arn";
+            ? "UPDATE exports SET status = $status, start_time = $start, end_time = $finish WHERE export_arn = $arn"
+            : "UPDATE imports SET status = $status, start_time = $start, end_time = $finish WHERE import_arn = $arn";
 #pragma warning restore CA2100
         var now = DateTime.UtcNow;
-        _ = command.Parameters.AddWithValue("$start", now.AddHours(-10).ToString("O", CultureInfo.InvariantCulture));
-        _ = command.Parameters.AddWithValue("$finish", now.AddHours(-hoursSinceCompletion).ToString("O", CultureInfo.InvariantCulture));
+        _ = command.Parameters.AddWithValue("$status", status);
+        _ = command.Parameters.AddWithValue("$start", now.AddHours(-hoursSinceStart).ToString("O", CultureInfo.InvariantCulture));
+        _ = command.Parameters.AddWithValue("$finish", hoursSinceCompletion is int hours
+            ? now.AddHours(-hours).ToString("O", CultureInfo.InvariantCulture)
+            : DBNull.Value);
         _ = command.Parameters.AddWithValue("$arn", arn);
         Assert.Equal(1, await command.ExecuteNonQueryAsync(Ct));
     }
